@@ -41,6 +41,133 @@ camera.position.set(0, 0, D);
 const controls = new OrbitControls(camera, canvas);
 controls.enableDamping = true; controls.dampingFactor = .06; controls.enablePan = false;
 controls.minDistance = 7; controls.maxDistance = 48; controls.enabled = false; controls.autoRotateSpeed = .45;
+
+/* ---------- 화면 필터(후처리): 장면을 한 장의 텍스처로 그린 뒤 브라운관처럼 다시 그린다 ----------
+   im-not-a-god 분석에서 가져온 기법. 정서 좌표가 화면의 ‘질감’까지 흔든다 (전부 편집자 추정).
+   - 통제감이 낮을수록(sub) 화면이 휘고(curv) 가로로 미끄러지는 잡음(jitter)이 잦다.
+   - 각성도(ar)가 높을수록 주사선이 진하고 빨리 흐르며, 심장 박동이 빨라진다.
+   - 불쾌할수록(neg) 색이 번지고(chroma) 노이즈가 많다.
+   모드: crt(브라운관) · ascii(글자) · pixel(저해상도) · off. 처음 3D가 2D 윤곽에 겹치는 동안은 효과가 0에서 시작한다. */
+const FILTERS = ['crt', 'ascii', 'pixel', 'off'], FILTER_NAME = { crt: '브라운관', ascii: '글자(ASCII)', pixel: '저해상도', off: '필터 끔' };
+let filter = 'off'; // 3D 탐색(정보 화면)에서는 필터를 쓰지 않는다. 취재 장의 연출에서만 켠다.
+/* 취재 장의 연출: 장마다 다른 화면 처리. 값은 편집자의 연출 규칙(추정)이다.
+   mode 0 브라운관 · 1 글자 · 2 저해상도. dark=가장자리부터 어둡게, desat=색 빼기, red=붉게, spot=커서 주변만 밝게, echo=잔상 */
+const PRESETS = {
+  scatter:   { id: 'adhd', mode: 0, curv: .05, scan: .12, roll: 1.2, chroma: 7, noise: .07, jitter: .9, desat: 0, dark: .25, red: 0, spot: 0, echo: .35, gaze: .6, spin: 1.4 },
+  ortho:     { id: 'gad', mode: 2, curv: .02, scan: .05, roll: 0, chroma: 0, noise: .02, jitter: 0, desat: .85, dark: .3, red: 0, spot: 0, echo: .8, gaze: 0, spin: 0, borrowed: true },
+  loops:     { id: 'gad', mode: 0, curv: .06, scan: .32, roll: 2.2, chroma: 2, noise: .1, jitter: .5, desat: .3, dark: .45, red: 0, spot: 0, echo: .5, gaze: .4, spin: .9 },
+  tremor:    { id: 'social', mode: 0, curv: .08, scan: .18, roll: .6, chroma: 2.5, noise: .06, jitter: .35, desat: .4, dark: .5, red: 0, spot: .9, echo: 0, gaze: -1.6, spin: .3 },
+  sag:       { id: 'dysthymia', mode: 0, curv: .12, scan: .25, roll: .15, chroma: 1, noise: .13, jitter: .15, desat: .92, dark: .9, red: 0, spot: 0, echo: .2, gaze: -.5, spin: .12, borrowed: true },
+  spike:     { id: 'ied', mode: 0, curv: .05, scan: .15, roll: .5, chroma: 3, noise: .05, jitter: .2, desat: .2, dark: .35, red: .15, spot: 0, echo: 0, gaze: .9, spin: .5 },
+  break:     { id: 'ptsd', mode: 0, curv: .07, scan: .2, roll: .4, chroma: 2, noise: .09, jitter: .3, desat: .6, dark: .55, red: 0, spot: 0, echo: .15, gaze: -.3, spin: .25 }
+};
+const story = { on: false, p: 0, k: 0, preset: null, flash: 0, red: 0, shake: 0, nextGlitch: 0 };
+const rt = new THREE.WebGLRenderTarget(4, 4, { type: THREE.HalfFloatType, colorSpace: THREE.LinearSRGBColorSpace, depthBuffer: true, samples: 4 });
+// 글자 지도: 밝기 순서대로 10칸. 가장 진한 칸은 ‘병’
+const glyphTex = (() => {
+  const G = ' .·:-=+*#병', c = document.createElement('canvas'); c.width = 32 * G.length; c.height = 32;
+  const g = c.getContext('2d'); g.fillStyle = '#fff'; g.font = '700 26px "Noto Sans KR", sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle';
+  [...G].forEach((ch, i) => g.fillText(ch, i * 32 + 16, 17));
+  const t = new THREE.CanvasTexture(c); t.minFilter = THREE.LinearFilter; t.magFilter = THREE.LinearFilter; t.generateMipmaps = false; return t;
+})();
+const postMat = new THREE.ShaderMaterial({
+  uniforms: {
+    tScene: { value: rt.texture }, tGlyph: { value: glyphTex }, uRes: { value: new THREE.Vector2(1, 1) }, uTime: { value: 0 },
+    uMode: { value: 0 }, uK: { value: 0 }, uCurv: { value: 0 }, uScan: { value: 0 }, uRoll: { value: 0 }, uChroma: { value: 0 },
+    uNoise: { value: 0 }, uJitter: { value: 0 }, uPulse: { value: 0 }, uCell: { value: 9 }, uPix: { value: 1 },
+    uDesat: { value: 0 }, uDark: { value: 0 }, uFlash: { value: 0 }, uRed: { value: 0 }, uShake: { value: new THREE.Vector2() }, uSpot: { value: 0 }, uMouse: { value: new THREE.Vector2(.5, .5) }, uEcho: { value: 0 }
+  },
+  vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0., 1.); }',
+  fragmentShader: `
+    precision highp float;
+    varying vec2 vUv;
+    uniform sampler2D tScene, tGlyph; uniform vec2 uRes, uShake, uMouse; uniform float uTime, uMode, uK, uCurv, uScan, uRoll, uChroma, uNoise, uJitter, uPulse, uCell, uPix, uDesat, uDark, uFlash, uRed, uSpot, uEcho;
+    float hash(vec2 p){ return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453); }
+    vec3 toSRGB(vec3 c){ c = max(c, 0.); return mix(c * 12.92, 1.055 * pow(c, vec3(1. / 2.4)) - .055, step(.0031308, c)); }
+    vec4 scene(vec2 uv){ vec4 c = texture2D(tScene, uv); if (c.a > 0.) c.rgb /= c.a; return c; }
+    void main(){
+      vec2 uv = vUv + uShake;
+      // 박동: 화면 전체가 아주 조금 다가왔다 물러난다
+      uv = (uv - .5) * (1. - .012 * uPulse * uK) + .5;
+      // 휨(배럴 왜곡)
+      vec2 cc = uv - .5; float r2 = dot(cc, cc);
+      uv = .5 + cc * (1. + uCurv * uK * r2 * 2.2);
+      // 가로 미끄러짐: 무작위 줄이 잠깐 옆으로 밀린다
+      float band = floor(uv.y * 48. + floor(uTime * 9.));
+      uv.x += (hash(vec2(band, floor(uTime * 9.))) - .5) * step(1. - uJitter * uK * .35, hash(vec2(floor(uTime * 9.), band * .37))) * .04;
+      if (uv.x < 0. || uv.x > 1. || uv.y < 0. || uv.y > 1.) { gl_FragColor = vec4(0.); return; }
+      vec4 col;
+      if (uMode > 1.5 && uMode < 2.5) {
+        // 저해상도: 큰 화소로 묶는다
+        vec2 px = uRes / uPix; vec2 q = (floor(uv * px) + .5) / px; col = scene(q);
+      } else if (uMode > .5 && uMode < 1.5) {
+        // 글자: 칸마다 밝기를 재고 그 밝기의 글자를 찍는다
+        vec2 cells = uRes / uCell; vec2 id = floor(uv * cells); vec2 f = fract(uv * cells);
+        vec4 c = scene((id + .5) / cells);
+        float lum = dot(c.rgb, vec3(.2126, .7152, .0722)) * c.a;
+        float gi = floor(clamp(pow(lum, .6) * 1.15, 0., .999) * 10.);
+        float m = texture2D(tGlyph, vec2((gi + f.x) / 10., 1. - f.y)).r;
+        col = vec4(c.rgb * 1.6 + .08, m * step(.02, c.a + lum));
+      } else {
+        // 번짐: 빨강과 파랑을 서로 반대로 민다
+        vec2 off = vec2(uChroma * uK / uRes.x, 0.) * (.6 + 2. * r2);
+        vec4 c = scene(uv); float a = max(c.a, max(scene(uv + off).a, scene(uv - off).a));
+        col = vec4(scene(uv + off).r, c.g, scene(uv - off).b, a);
+      }
+      // 잔상: 같은 장면이 옆으로 반복된다(강박·불안의 되풀이)
+      if (uEcho > 0.) { for (int e = 1; e <= 3; e++) { vec4 g = scene(uv - vec2(.028 * float(e) * uEcho, 0.)); col.rgb = max(col.rgb, g.rgb * (.45 / float(e)) * uK); col.a = max(col.a, g.a * (.45 / float(e)) * uK); } }
+      vec3 rgb = col.rgb;
+      rgb = mix(rgb, vec3(dot(rgb, vec3(.2126, .7152, .0722))), uDesat * uK);
+      rgb = mix(rgb, rgb * vec3(1.6, .35, .3), uRed * uK);
+      // 주사선: 각성도만큼 진하고 위로 흐른다
+      float sl = .5 + .5 * sin((uv.y * uRes.y * .5 + uTime * uRoll * 40.) * 3.14159);
+      rgb *= 1. - uScan * uK * (1. - sl) * step(uMode, .5 + 1.5 * step(1.5, uMode));
+      // 박동 밝기, 가장자리 어둡게
+      rgb *= 1. + .18 * uPulse * uK;
+      float vig = 1. - .9 * uK * pow(r2 * 1.9, 1.6) * step(uMode, 2.5);
+      rgb *= vig;
+      // 사이드부터 어두워진다(우울·불안) / 커서 주변만 밝다(시선)
+      float side = smoothstep(.12, .62, abs(vUv.x - .5) * 2.) * .9 + smoothstep(.3, .9, abs(vUv.y - .5) * 2.) * .5;
+      rgb *= 1. - uDark * uK * clamp(side, 0., 1.);
+      float sp = 1. - smoothstep(.08, .38, distance(vUv * vec2(uRes.x / uRes.y, 1.), uMouse * vec2(uRes.x / uRes.y, 1.)));
+      rgb *= mix(1., .15 + 1.2 * sp, uSpot * uK);
+      // 섬광(폭발·침습): 화면이 하얗게 또는 반전된다
+      rgb = mix(rgb, uFlash > 0. ? vec3(1.) - rgb * .4 : rgb, abs(uFlash));
+      // 노이즈: 화면 유리 위에 앉은 모래
+      float n = (hash(uv * uRes + fract(uTime * 61.) * 100.) - .5) * uNoise * uK;
+      float a = max(col.a, abs(uFlash) * .9);
+      rgb = toSRGB(rgb) + n;
+      float glass = abs(n) * .9 * step(uMode, 2.5);
+      a = clamp(max(a, glass), 0., 1.);
+      gl_FragColor = vec4(clamp(rgb, 0., 1.) * a, a);
+    }`,
+  transparent: true, depthTest: false, depthWrite: false, premultipliedAlpha: true
+});
+const postScene = new THREE.Scene(), postCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+postScene.add(new THREE.Mesh(new THREE.PlaneGeometry(2, 2), postMat));
+function postResize() {
+  const w = renderer.domElement.width, h = renderer.domElement.height;
+  // 브라운관·글자는 화면 해상도의 최대 1.5배 밀도까지만(휴대폰 발열 방지), 저해상도는 1/6
+  const k = filter === 'pixel' ? 1 : Math.min(1, 1.5 / renderer.getPixelRatio());
+  rt.setSize(Math.max(4, Math.round(w * k)), Math.max(4, Math.round(h * k)));
+  postMat.uniforms.uRes.value.set(w, h);
+  postMat.uniforms.uCell.value = Math.round(9 * renderer.getPixelRatio());
+  postMat.uniforms.uPix.value = Math.round(7 * renderer.getPixelRatio());
+}
+function renderFrame() {
+  if (filter === 'off') { renderer.setRenderTarget(null); renderer.render(scene, camera); return; }
+  renderer.setRenderTarget(rt); renderer.setClearColor(0x000000, 0); renderer.clear(); renderer.render(scene, camera);
+  renderer.setRenderTarget(null); renderer.clear(); renderer.render(postScene, postCam);
+}
+
+/* ---------- 시선(취재 장의 연출에서만): 형태가 마우스를 천천히 따라온다 ----------
+   통제감이 높으면 마주 보고, 낮으면 눈을 피한다(반대로 돈다). 사회불안장애 장에서는 강하게 피한다. (추정) */
+const gaze = { mx: 0, my: 0, x: 0, y: 0 };
+addEventListener('pointermove', e => {
+  const x = e.clientX / innerWidth * 2 - 1, y = -(e.clientY / innerHeight) * 2 + 1;
+  gaze.mx = x; gaze.my = y;
+});
+
 scene.add(new THREE.HemisphereLight(0xffffff, 0x222233, 1.1));
 const key = new THREE.DirectionalLight(0xffffff, 2.2); key.position.set(6, 9, 10); scene.add(key);
 const rim = new THREE.DirectionalLight(0xffffff, 1.4); rim.position.set(-8, -3, -10); scene.add(rim);
@@ -183,10 +310,23 @@ const sound = {
       this.o1 = c.createOscillator(); this.o1.type = 'triangle'; this.o2 = c.createOscillator(); this.o2.type = 'sine'; this.sub = c.createOscillator(); this.sub.type = 'sine';
       this.subGain = c.createGain(); this.o1.connect(this.trem); this.o2.connect(this.trem); this.sub.connect(this.subGain); this.subGain.connect(this.filter);
       [this.o1, this.o2, this.sub].forEach(o => o.start());
+      // 브라운관 잡음: 흰 잡음을 띠 통과 필터로 깎아 ‘치익’ 소리를 만든다. 불쾌할수록 크다
+      const nb = c.createBuffer(1, c.sampleRate * 2, c.sampleRate), ch = nb.getChannelData(0); for (let i = 0; i < ch.length; i++) ch[i] = Math.random() * 2 - 1;
+      this.hiss = c.createBufferSource(); this.hiss.buffer = nb; this.hiss.loop = true;
+      this.hissF = c.createBiquadFilter(); this.hissF.type = 'bandpass'; this.hissF.frequency.value = 5200; this.hissF.Q.value = .7;
+      this.hissG = c.createGain(); this.hissG.gain.value = 0; this.hiss.connect(this.hissF); this.hissF.connect(this.hissG); this.hissG.connect(this.out); this.hiss.start();
     }
     this.ctx.resume(); this.on = true; this.out.gain.setTargetAtTime(.09, this.ctx.currentTime, .4);
   },
   stop() { if (!this.ctx) return; this.on = false; this.out.gain.setTargetAtTime(0, this.ctx.currentTime, .2); },
+  // 심장 박동 한 번: 낮은 사인파가 빠르게 떨어지며 사라진다
+  thump(v) {
+    if (!this.on) return;
+    const c = this.ctx, t = c.currentTime, o = c.createOscillator(), g = c.createGain();
+    o.type = 'sine'; o.frequency.setValueAtTime(78, t); o.frequency.exponentialRampToValueAtTime(38, t + .16);
+    g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(.55 * v, t + .012); g.gain.exponentialRampToValueAtTime(.001, t + .22);
+    o.connect(g); g.connect(this.out); o.start(t); o.stop(t + .25);
+  },
   update([V, A, Dm]) {
     if (!this.on) return;
     const t = this.ctx.currentTime, ar = (A + 1) / 2, pos = (V + 1) / 2, f = 174.6 * Math.pow(2, A * .3);
@@ -197,6 +337,7 @@ const sound = {
     this.lfo.frequency.setTargetAtTime(.5 + 11 * ar * ar, t, .2);
     this.lfoGain.gain.setTargetAtTime(.15 + .45 * ar, t, .2);
     this.filter.frequency.setTargetAtTime(500 + 2600 * pos * pos + 900 * ar, t, .2);
+    this.hissG.gain.setTargetAtTime(filter === 'off' ? 0 : .04 + .22 * (1 - pos), t, .3);
   }
 };
 
@@ -204,19 +345,21 @@ const sound = {
 let cur = 0, from = 0, morph = 1, morphT0 = 0, active = false, mode = 'form', paused = false, override = null, hl = null;
 let t0 = 0, last = 0, raf = 0, dyn = 0, introT0 = 0, visited = new Set(), hoverMini = -1;
 const vadNow = [0, 0, 0], trail = [];
+let beatPh = 0, beat = 0;
 const fit = { visW: 19.2, visH: 10.8, shiftX: 0, shiftY: 0 };
 let camTween = null;
 
 function resize() {
   const w = innerWidth, h = innerHeight;
   renderer.setSize(w, h, false); camera.aspect = w / h;
+  postResize();
   const boxW = Math.min(w, h * 16 / 9), boxH = boxW * 9 / 16;
   fit.visH = 10.8 * h / boxH; fit.visW = fit.visH * camera.aspect;
   if (!active || camTween?.intro || !isMobile()) camera.fov = 2 * Math.atan(fit.visH / 2 / D) * 180 / Math.PI;
   else camera.fov = 40;
   camera.updateProjectionMatrix();
   const pw = panel.getBoundingClientRect().width || 0, mobile = w <= 640;
-  fit.shiftX = mobile ? 0 : (pw / 2) * fit.visW / w;
+  fit.shiftX = mobile || story.on ? 0 : (pw / 2) * fit.visW / w;
   fit.shiftY = mobile ? -(h * .24) * fit.visH / h : 0;
 }
 let resizeT = 0;
@@ -493,7 +636,7 @@ function toggleSound() { if (sound.on) sound.stop(); else sound.start(); soundBt
 function togglePause() { paused = !paused; pauseBtn.setAttribute('aria-pressed', paused); pauseBtn.textContent = paused ? '자동 변화 다시 켜기' : '자동 변화 일시정지'; if (!camTween) controls.autoRotate = !paused && !reduced(); }
 soundBtn.addEventListener('click', toggleSound); pauseBtn.addEventListener('click', togglePause);
 document.addEventListener('keydown', e => {
-  if (!active || e.target.closest?.('input[type="range"],input[type="radio"],textarea') || (e.key === ' ' && e.target.closest?.('button,[role="button"]'))) return;
+  if (!active || story.on || e.target.closest?.('input[type="range"],input[type="radio"],textarea') || (e.key === ' ' && e.target.closest?.('button,[role="button"]'))) return;
   if (e.key === 'ArrowRight') select((cur + 1) % DATA.length);
   else if (e.key === 'ArrowLeft') select((cur + DATA.length - 1) % DATA.length);
   else if (e.key === 'v' || e.key === 'V') setMode('space');
@@ -502,8 +645,32 @@ document.addEventListener('keydown', e => {
   else if (e.key === ' ') { e.preventDefault(); togglePause(); }
 });
 
+/* ---------- 취재 장의 연출: 같은 3D 캔버스를 본문 뒤 배경으로 쓴다 ---------- */
+function storyShow(profile, idx) {
+  const pr = PRESETS[profile]; if (!pr) return;
+  const i = idx ?? DATA.findIndex(d => d.id === pr.id);
+  story.on = true; story.preset = pr; story.flash = 0; story.red = 0;
+  cur = from = i; morph = 1; override = null; mode = 'form'; hl = null; space.visible = false; setLabels([]);
+  retarget(); ptsCol.set(ptsTarget);
+  axisState.x0 = axisState.tx0; axisState.w = axisState.tw; axisState.col.copy(axisState.tcol);
+  stage.style.setProperty('--color', DATA[i].color);
+  filter = ['crt', 'ascii', 'pixel'][pr.mode]; controls.enabled = false; camTween = null;
+  if (!active) { active = true; t0 = last = introT0 = performance.now(); dyn = 0; vadNow.splice(0, 3, ...currentVAD(DATA[i], 0)); trail.length = 0; cancelAnimationFrame(raf); raf = requestAnimationFrame(loop); }
+  root.position.set(0, 0, 0); root.scale.setScalar(.8);
+  stage.classList.add('story-viz'); resize();
+}
+function storyHide() {
+  if (!story.on) return;
+  story.on = false; stage.classList.remove('story-viz'); filter = 'off';
+  if (stage.dataset.phase !== 'viz') { active = false; cancelAnimationFrame(raf); renderer.setRenderTarget(null); renderer.clear(); }
+  resize();
+}
+function storySet(p, k) { story.p = p; story.k = k; }
+function storyEvent(kind) { if (kind === 'burst') { story.flash = 1; story.red = 1; story.shake = 1; } else if (kind === 'flash') { story.flash = -1; story.shake = .5; } }
+
 /* ---------- 진입·퇴장 ---------- */
 function enter(i) {
+  story.on = false; stage.classList.remove('story-viz'); filter = 'off';
   cur = from = i; morph = 1; visited = new Set([i]); override = null; mode = 'form'; stage.dataset.mode = 'form'; hl = null;
   stage.querySelectorAll('.modes button').forEach(b => b.setAttribute('aria-pressed', b.dataset.mode === 'form'));
   space.visible = false; setLabels([]);
@@ -524,7 +691,7 @@ function leave() {
   active = false; cancelAnimationFrame(raf); camTween = null;
   panel.hidden = true; controls.enabled = false; tip.hidden = true; setLabels([]); sound.stop();
   soundBtn.setAttribute('aria-pressed', false); soundBtn.textContent = '소리 꺼짐';
-  renderer.clear();
+  renderer.setRenderTarget(null); renderer.clear();
 }
 
 /* ---------- 루프 ---------- */
@@ -536,7 +703,12 @@ function loop(now) {
   if (!paused) dyn += dt;
   const life = reduced() ? .4 : ease(clamp((now - introT0 - 400) / 2400));
   let tweenK = 1;
-  if (camTween) {
+  if (story.on) {
+    // 연출 중 카메라: 천천히 돈다. 세로 화면에서는 뒤로 물러나 형태가 다 들어오게 한다
+    const pr = story.preset, a = time * .12 * (pr.spin || .2) + .6, dist = 15.5 / Math.min(1, camera.aspect * 1.15);
+    camera.fov = 34; camera.updateProjectionMatrix();
+    camera.position.set(Math.sin(a) * dist, 1.4 + Math.sin(time * .2) * .6, Math.cos(a) * dist); camera.lookAt(0, 0, 0);
+  } else if (camTween) {
     tweenK = clamp((now - camTween.t0 - camTween.delay) / camTween.dur); const e = ease(tweenK);
     camera.position.lerpVectors(camTween.from.pos, camTween.to.pos, e);
     controls.target.lerpVectors(camTween.from.tgt, camTween.to.tgt, e);
@@ -559,6 +731,15 @@ function loop(now) {
   const vp = vadParams(vadNow, life, { surface: hl === 'surface', motion: hl === 'motion' });
   const ar = (vadNow[1] + 1) / 2, sub = (1 - vadNow[2]) / 2, neg = (1 - vadNow[0]) / 2;
   const spaceK = mode === 'space' ? ease(tweenK) : (space.visible ? 1 - ease(tweenK) : 0);
+  // 연출 중에만: 심장 박동(각성도 → 분당 54–128회, 두 박)과 시선. 3D 탐색(정보 화면)에서는 쓰지 않는다. (추정)
+  if (story.on) {
+    const bpm = 54 + 74 * ar; beatPh += dt * bpm / 60;
+    if (beatPh >= 1) beatPh -= Math.floor(beatPh);
+    beat = reduced() ? 0 : story.k * (Math.exp(-Math.pow(beatPh / .05, 2)) + .6 * Math.exp(-Math.pow((beatPh - .28) / .05, 2)) + Math.exp(-Math.pow((beatPh - 1) / .05, 2)));
+    const face = story.preset.gaze, gk = Math.min(1, dt * (.4 + 1.8 * ar));
+    gaze.x += (gaze.mx - gaze.x) * gk; gaze.y += (gaze.my - gaze.y) * gk;
+    if (!reduced()) { root.rotation.y = gaze.x * .45 * face; root.rotation.x = -gaze.y * .25 * face; }
+  } else { beat = 0; root.rotation.set(0, 0, 0); }
 
   // 주 형태
   const morphing = km < 1;
@@ -566,7 +747,7 @@ function loop(now) {
   const wob = life * sub * sub * (hl === 'size' ? 2.2 : 1);
   form.position.set(Math.sin(dyn * 1.3) * .35 * wob, Math.sin(dyn * 2.1 + 1) * .25 * wob, 0);
   form.rotation.z = Math.sin(dyn * 1.7) * .06 * wob; form.rotation.x = Math.sin(dyn * .9) * .25 * wob;
-  form.scale.setScalar((1 - .22 * sub * life + .03 * Math.sin(dyn * (3 + 6 * ar)) * wob) * (morphing ? 1 - .12 * Math.sin(Math.PI * morph) : 1));
+  form.scale.setScalar((1 - .22 * sub * life + .03 * Math.sin(dyn * (3 + 6 * ar)) * wob) * (morphing ? 1 - .12 * Math.sin(Math.PI * morph) : 1) * (1 + .035 * beat * (hl === 'pulse' ? 2.4 : 1)));
   mat.opacity = (hl === 'axis' || hl === 'points' ? .35 : 1) * (1 - spaceK);
   mat.emissive.set(hl === 'shape' ? d.color : 0x000000); mat.emissiveIntensity = hl === 'shape' ? .35 + .25 * Math.sin(time * 5) : 0;
   main.mesh.visible = mat.opacity > .02;
@@ -612,9 +793,28 @@ function loop(now) {
     labelNodes.forEach((n, k) => { if (k < DATA.length) n.el.classList.toggle('cur', k === cur); });
     if (mode !== 'space' && !camTween) { space.visible = false; setLabels([]); }
   }
-  drawLabels();
-  renderer.render(scene, camera);
+  if (!story.on) drawLabels();
+  // 화면 처리 값(연출 중에만): 장의 연출 규칙 × 정서 좌표 × 스크롤 진행
+  const crtK = story.on ? story.k * (reduced() ? .35 : 1) : 0;
+  const U = postMat.uniforms;
+  U.uMode.value = { crt: 0, ascii: 1, pixel: 2, off: 3 }[filter];
+  U.uTime.value = reduced() ? 0 : time; U.uK.value = crtK;
+  if (story.on) {
+    const pr = story.preset;
+    U.uCurv.value = pr.curv + .06 * sub; U.uJitter.value = pr.jitter * (.5 + .5 * neg);
+    U.uScan.value = pr.scan; U.uRoll.value = reduced() ? 0 : pr.roll;
+    U.uChroma.value = (pr.chroma + 1.5 * neg) * renderer.getPixelRatio(); U.uNoise.value = pr.noise;
+    U.uDesat.value = pr.desat; U.uDark.value = pr.dark; U.uSpot.value = pr.spot; U.uEcho.value = pr.echo;
+    U.uMouse.value.set((gaze.mx + 1) / 2, (gaze.my + 1) / 2);
+    // 침습(PTSD): 예고 없이 짧은 반전 섬광
+    if (pr.id === 'ptsd' && !reduced() && now > story.nextGlitch && story.k > .5) { story.nextGlitch = now + 2500 + Math.random() * 4500; storyEvent('flash'); }
+    story.flash *= Math.pow(.02, dt); story.red *= Math.pow(.25, dt); story.shake *= Math.pow(.03, dt);
+    U.uFlash.value = reduced() ? 0 : story.flash; U.uRed.value = pr.red + story.red * .85;
+    U.uShake.value.set((Math.random() - .5) * .03 * story.shake, (Math.random() - .5) * .02 * story.shake);
+    U.uPulse.value = beat;
+  }
+  renderFrame();
 }
 
 resize();
-window.viz = { enter, leave, select, setMode };
+window.viz = { enter, leave, select, setMode, story: { show: storyShow, hide: storyHide, set: storySet, event: storyEvent } };

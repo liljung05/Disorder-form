@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="theme-color" content="#ffffff">
-<meta name="description" content="‘정신병자’라는 이름 뒤에 있는 열여섯 개의 질환. 막대를 눌러 각 질환을 수치로 해부하고 3D 형태로 시각화한다.">
+<meta name="description" content="‘정신병자’라는 이름 뒤의 일곱 사람. 정신질환 진단을 받은 당사자들이 직접 말하는 삶을, 질환마다 다른 연출로 따라간다.">
 <title>질환의 형태</title>
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+KR:wght@400;500;700;900&display=swap" rel="stylesheet">
@@ -136,9 +136,12 @@
   <!-- 점검용 격자 보기: G 키 또는 주소 끝 ?grid -->
   <div class="grid-guide" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><b></b></div>
 </main>
+<!-- 이야기: 일곱 사람의 장. 타이틀 아래로 스크롤하면 이어진다 (story.js가 채운다) -->
+<article class="story" aria-label="일곱 사람의 이야기"></article>
 <script src="data.js"></script>
 <script src="stage.js"></script>
 <script type="module" src="viz.js"></script>
+<script src="story.js"></script>
 <script src="inspector.js"></script>
 </body>
 </html>

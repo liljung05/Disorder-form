@@ -219,7 +219,7 @@
     p.addEventListener('pointerleave', unpeek);
     p.addEventListener('focus', () => { if (phase === '10') peek(i); });
     p.addEventListener('blur', unpeek);
-    p.addEventListener('click', e => { e.stopPropagation(); if (phase === '10' || (phase === '11' && i !== current)) choose(i); });
+    p.addEventListener('click', e => { e.stopPropagation(); if (document.documentElement.classList.contains('is-scrolled')) return; if (phase === '10' || (phase === '11' && i !== current)) choose(i); });
     p.addEventListener('keydown', e => {
       if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); if (phase === '10') choose(i, true); }
       if (['ArrowDown', 'ArrowUp'].includes(e.key)) { e.preventDefault(); rowPaths[(i + (e.key === 'ArrowDown' ? 1 : rowPaths.length - 1)) % rowPaths.length].focus(); }
@@ -250,6 +250,7 @@
     if (next !== '10' && next !== '11') unpeek();
     phase = next;
     stage.dataset.phase = next;
+    document.documentElement.classList.toggle('lock', next !== '10');   // 이야기 스크롤은 타이틀(10)에서만
     rowPaths.forEach(p => p.setAttribute('tabindex', next === '10' ? 0 : -1));
     hero.setAttribute('tabindex', next === '11' ? 0 : -1);
     const touch = matchMedia('(hover: none)').matches;
@@ -290,6 +291,7 @@
     animate({ ...state, ...WAVE }, ms(1100), () => {
       setTimeout(() => {
         if (my !== token) return;
+        $('.back').textContent = '← 타이틀';
         window.viz?.enter(current);           // 3D 형태가 같은 자리, 같은 윤곽으로 나타난다
         setPhase('viz');
         live.textContent = `${d.name}의 3D 시각화. 오른쪽에 개념과 시각화 방식이 있습니다.`;
@@ -303,7 +305,28 @@
     splitRows(-1);
     render({ ...BASE, op: 0 });
     setPhase('10');
+    if (returnY != null) {   // 이야기의 ‘3D로 자세히’에서 왔으면 읽던 자리로 돌아간다
+      const y = returnY; returnY = null;
+      stage.classList.remove('from-story');
+      scrollTo(0, y); window.story?.refresh();
+      live.textContent = '읽던 이야기로 돌아왔습니다.';
+      return;
+    }
     live.textContent = '전체 질환 막대. 막대를 고르면 해당 질환을 볼 수 있습니다.';
+  }
+  /* 이야기 → 3D 탐색: 읽던 자리를 기억하고, 막대 단계를 건너뛰어 바로 연다 */
+  let returnY = null;
+  function explore(i) {
+    returnY = scrollY;
+    token++; cancelAnimationFrame(tween);
+    current = i; hero.style.fill = DATA[i].color;
+    render({ ...BASE, op: 0 });
+    window.viz?.story.hide();
+    stage.classList.add('from-story');
+    window.viz?.enter(i);
+    setPhase('viz');
+    $('.back').textContent = '← 이야기로';
+    live.textContent = `${DATA[i].name}의 3D 시각화. Esc를 누르면 읽던 이야기로 돌아갑니다.`;
   }
   hero.addEventListener('click', e => { e.stopPropagation(); reveal(); });
   hero.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); reveal(); } });
@@ -314,5 +337,5 @@
 
   render({ ...BASE, op: 0 });
   setPhase('10');
-  window.stage = { choose, reveal, overview, get phase() { return phase; } };
+  window.stage = { choose, reveal, overview, explore, get phase() { return phase; } };
 })();
